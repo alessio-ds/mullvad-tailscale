@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+###############################################################################
+# mnfw — Mullvad VPN Failover Watcher
+#
+# Watches the Mullvad WireGuard tunnel (wg0-mullvad) and, when the current
+# relay dies, switches to the next DAITA-enabled Japanese relay (preferably
+# Tokyo, closest to Thailand) so traffic stays inside the VPN tunnel without
+# falling back to multihop/another relay hop.
+#
+# Fully offline-safe: it talks only to the local mullvad daemon and pings
+# 1.1.1.1 over the tunnel interface. No external API, no website fetch.
+#
+# Install (run as root):
+#   cp mnfw /usr/local/bin/mnfw && chmod +x /usr/local/bin/mnfw
+#   (crontab -l 2>/dev/null; echo "* * * * * /usr/local/bin/mnfw watch") | crontab -
+#
+# Requires: mullvad, ping, jq, ip, nft, tailscale (already present on this box).
+###############################################################################
+
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+BASE_DIR="/root/mullvad-tailscale"
+RULES_FILE="${BASE_DIR}/mullvad.rules"
+LOCK_FILE="/run/mnfw.lock"
+LOG_FILE="${BASE_DIR}/mnfw.log"
+STATE_FILE="${BASE_DIR}/mnfw.state"
+
+# Ordered failover list: all Japan, all DAITA-enabled (no multihop fallback).
+# Index 0 is the "closest"/primary we switch back to after the cooldown.
+PRIMARY_RELAY="jp-tyo-wg-201"
+FAILOVER_RELAYS=(
+    jp-tyo-wg-202
+    jp-tyo-wg-203
+    jp-tyo-wg-101
+    jp-tyo-wg-102
+    jp-osa-wg-101
+    jp-osa-wg-102
+    jp-osa-wg-103
+)
+ALL_RELAYS=("${PRIMARY_RELAY}" "${FAILOVER_RELAYS[@]}")
+
+# --- Tunables (seconds) -----------------------------------------------------
+PROBE_INTERVAL=30          # how often we probe while watching (cron-driven)
+BAD_RELAY_COOLDOWN=300     # 5 min before retrying a relay that just failed
+PRIMARY_SWITCHBACK_COOLDOWN=1200  # 20 min before moving back to primary
+CONNECT_WAIT_MAX=120       # seconds to wait for mullvad connect -w
+PROBE_TARGET="1.1.1.1"
+PROBE_COUNT=2
+PROBE_TIMEOUT=5
+# ----------------------------------------------------------------------------
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"${LOG_FILE}"
+}
+
+# Current relay hostname from mullvad status --json.
+# Hostname lives under .details.location.hostname (verified on this box).
+current_relay() {
+    mullvad status --json 2>/dev/null | jq -r '.details.location.hostname // empty' 2>/dev/null
+}
+
+# Connection state from mullvad status --json.
+vpn_state() {
+    mullvad status --json 2>/dev/null | jq -r '.state // "disconnected"' 2>/dev/null
+}
+
+# Is DAITA on? (status shows feature_indicators including "Daita")
+daita_on() {
+    mullvad status --json 2>/dev/null | jq -e '(.feature_indicators // []) | any(. == "Daita")' >/dev/null 2>&1
+}
+
+# Is the given relay currently set as the constraint location?
+relay_is_set() {
+    local host="$1"
+    mullvad relay get 2>/dev/null | grep -q "hostname ${host}"
+}
+
+# Probe: tunnel must be up AND ping must reach 1.1.1.1 via wg0-mullvad only.
+# Using -I wg0-mullvad guarantees we never count a plain WAN route as healthy.
+tunnel_ok() {
+    ip link show wg0-mullvad >/dev/null 2>&1 || return 1
+    ping -c "${PROBE_COUNT}" -W "${PROBE_TIMEOUT}" -I wg0-mullvad "${PROBE_TARGET}" >/dev/null 2>&1
+}
+
+# Re-insert the tailscale0 accept rules into Mullvad's restrictive table and
+# re-apply the mnf rules file so SSH-over-Tailscale keeps working after a
+# reconnect (Mullvad rebuilds its inet mullvad table on tunnel changes).
+restore_tailscale_rules() {
+    local applied=0
+    if [[ -f "${RULES_FILE}" ]]; then
+        sudo nft -f "${RULES_FILE}" >>"${LOG_FILE}" 2>&1 && applied=1
+    fi
+    sudo nft add table inet mullvad >>"${LOG_FILE}" 2>&1 || true
+    sudo nft add chain inet mullvad input    >>"${LOG_FILE}" 2>&1 || true
+    sudo nft add chain inet mullvad output   >>"${LOG_FILE}" 2>&1 || true
+    sudo nft add chain inet mullvad forward  >>"${LOG_FILE}" 2>&1 || true
+    sudo nft insert rule inet mullvad input    iifname "tailscale0" accept >>"${LOG_FILE}" 2>&1 || true
+    sudo nft insert rule inet mullvad output   oifname "tailscale0" accept >>"${LOG_FILE}" 2>&1 || true
+    sudo nft insert rule inet mullvad forward  iifname "tailscale0" accept >>"${LOG_FILE}" 2>&1 || true
+    sudo nft insert rule inet mullvad forward  oifname "tailscale0" accept >>"${LOG_FILE}" 2>&1 || true
+    return "${applied}"
+}
+
+switch_to() {
+    local target="$1"
+    if relay_is_set "${target}"; then
+        log "relay ${target} already set, skipping relay set"
+    else
+        log "setting relay to ${target}"
+        sudo mullvad relay set location "${target}" >>"${LOG_FILE}" 2>&1 || return 1
+    fi
+    log "connecting to ${target} (waiting up to ${CONNECT_WAIT_MAX}s)..."
+    sudo mullvad connect -w >>"${LOG_FILE}" 2>&1
+    local rc=$?
+    if [[ ${rc} -ne 0 ]]; then
+        log "connect to ${target} failed (rc=${rc})"
+        return ${rc}
+    fi
+    restore_tailscale_rules
+    # Record state.
+    printf 'relay=%s\nswitched_at=%s\n' "${target}" "$(date +%s)" >"${STATE_FILE}"
+    log "connected to ${target}; tailscale rules restored"
+    return 0
+}
+
+# Mark a relay as temporarily bad so we don't immediately retry it.
+mark_bad() {
+    local host="$1"
+    local now
+    now=$(date +%s)
+    local existing
+    existing=$(jq -r --arg h "${host}" '.bad // {} | .[$h] // 0' "${STATE_FILE}" 2>/dev/null || echo 0)
+    jq --arg h "${host}" --argjson t "${now}" '.bad //= {} | .bad[$h] = $t' "${STATE_FILE}" >"${STATE_FILE}.tmp" 2>/dev/null \
+        && mv "${STATE_FILE}.tmp" "${STATE_FILE}" || true
+    log "marked ${host} as bad (cooldown ${BAD_RELAY_COOLDOWN}s)"
+}
+
+# Is a relay inside its bad-relay cooldown?
+is_bad() {
+    local host="$1"
+    local now bad_until
+    now=$(date +%s)
+    bad_until=$(jq -r --arg h "${host}" '(.bad // {})[$h] // 0' "${STATE_FILE}" 2>/dev/null || echo 0)
+    [[ ${now} -lt $((bad_until + BAD_RELAY_COOLDOWN)) ]]
+}
+
+clear_bad() {
+    jq 'del(.bad)' "${STATE_FILE}" >"${STATE_FILE}.tmp" 2>/dev/null && mv "${STATE_FILE}.tmp" "${STATE_FILE}" || true
+}
+
+# Primary relay cooldown (switch-back timer).
+primary_cooldown_active() {
+    local now switched_at
+    now=$(date +%s)
+    switched_at=$(jq -r '.switched_at // 0' "${STATE_FILE}" 2>/dev/null || echo 0)
+    [[ ${now} -lt $((switched_at + PRIMARY_SWITCHBACK_COOLDOWN)) ]]
+}
+
+clear_switchback() {
+    jq 'del(.switched_at)' "${STATE_FILE}" >"${STATE_FILE}.tmp" 2>/dev/null && mv "${STATE_FILE}.tmp" "${STATE_FILE}" || true
+}
+
+# Pick the best available relay: primary if cooldown expired, else first
+# non-bad relay in the ordered list, preferring to stay on current if healthy.
+pick_relay() {
+    local current
+    current=$(current_relay)
+
+    # If the primary cooldown expired, try to return to the primary (lowest
+    # latency / closest to Thailand).
+    if ! primary_cooldown_active; then
+        if [[ -n "${current}" && "${current}" == "${PRIMARY_RELAY}" ]]; then
+            echo "${PRIMARY_RELAY}"
+            return
+        fi
+        if ! is_bad "${PRIMARY_RELAY}"; then
+            echo "${PRIMARY_RELAY}"
+            return
+        fi
+    fi
+
+    # Otherwise walk the ordered list for the first healthy (non-bad) relay.
+    # Prefer staying on the current relay if it's still in the list and not bad.
+    for r in "${ALL_RELAYS[@]}"; do
+        if [[ "${r}" == "${current}" ]] && ! is_bad "${r}"; then
+            echo "${r}"
+            return
+        fi
+    done
+    for r in "${ALL_RELAYS[@]}"; do
+        if ! is_bad "${r}"; then
+            echo "${r}"
+            return
+        fi
+    done
+    # Everything bad: clear cooldowns and fall back to primary anyway.
+    clear_bad
+    echo "${PRIMARY_RELAY}"
+}
+
+do_watch() {
+    local state target current
+    state=$(vpn_state)
+    current=$(current_relay)
+
+    if [[ "${state}" != "connected" ]]; then
+        log "VPN state=${state}; attempting reconnect"
+        target=$(pick_relay)
+        if switch_to "${target}"; then
+            return 0
+        fi
+        log "reconnect to ${target} failed"
+        mark_bad "${target}"
+        return 1
+    fi
+
+    # Connected: verify the tunnel actually carries traffic.
+    if tunnel_ok; then
+        # Healthy. If we're on a non-primary relay and the primary cooldown
+        # has expired, consider switching back to reduce latency.
+        if [[ -n "${current}" && "${current}" != "${PRIMARY_RELAY}" ]]; then
+            if ! primary_cooldown_active && ! is_bad "${PRIMARY_RELAY}"; then
+                log "tunnel healthy on ${current}; primary cooldown expired, switching back to ${PRIMARY_RELAY}"
+                if switch_to "${PRIMARY_RELAY}"; then
+                    clear_switchback
+                    return 0
+                fi
+                log "switchback to ${PRIMARY_RELAY} failed, staying on ${current}"
+            fi
+        fi
+        return 0
+    fi
+
+    # Tunnel declared connected but probe failed: treat as dead and failover.
+    log "VPN reports connected but tunnel probe (${PROBE_TARGET} via wg0-mullvad) failed on ${current:-unknown}"
+    if [[ -n "${current}" ]]; then
+        mark_bad "${current}"
+    fi
+    target=$(pick_relay)
+    if [[ "${target}" == "${current}" ]]; then
+        log "no alternative relay available; will retry current after cooldown"
+        return 1
+    fi
+    if switch_to "${target}"; then
+        return 0
+    fi
+    log "failover to ${target} failed"
+    mark_bad "${target}"
+    return 1
+}
+
+cmd_watch() {
+    # Single-instance guard.
+    if [[ -f "${LOCK_FILE}" ]]; then
+        local pid
+        pid=$(cat "${LOCK_FILE}" 2>/dev/null)
+        if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+            echo "mnfw already running (pid ${pid})" >&2
+            exit 0
+        fi
+    fi
+    echo $$ >"${LOCK_FILE}"
+    trap 'rm -f "${LOCK_FILE}"' EXIT
+
+    do_watch
+}
+
+cmd_status() {
+    local state cur target
+    state=$(vpn_state)
+    cur=$(current_relay)
+    echo "state:       ${state}"
+    echo "relay:       ${cur:-none}"
+    echo "daita:       $(daita_on && echo on || echo off)"
+    echo "primary:     ${PRIMARY_RELAY}"
+    if [[ -f "${STATE_FILE}" ]]; then
+        echo "bad relays:  $(jq -r '(.bad // {} | keys | join(", ")) // "none"' "${STATE_FILE}")"
+        echo "switched at: $(jq -r '.switched_at // "never"' "${STATE_FILE}")"
+    fi
+    echo "tunnel ok:   $(tunnel_ok && echo yes || echo no)"
+}
+
+cmd_help() {
+    cat <<EOF
+usage: mnfw <command>
+
+Commands:
+  watch   Run one failover-watch iteration (meant for cron, e.g. every 1-5 min).
+  status  Print current VPN/relay/tunnel state.
+  help    Show this help.
+
+Configuration lives at the top of this script: ordered Japan DAITA relay list,
+probe target/timeout, and failover/switchback cooldowns.
+
+Logs:   ${LOG_FILE}
+State:  ${STATE_FILE}
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+    case "${cmd}" in
+        watch)  cmd_watch ;;
+        status) cmd_status ;;
+        help|*) cmd_help ;;
+    esac
+}
+
+main "$@"
