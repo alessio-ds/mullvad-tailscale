@@ -56,6 +56,27 @@ log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"${LOG_FILE}"
 }
 
+# Print current watcher state as a JSON object, migrating the legacy
+# key=value format if needed. Always returns a valid JSON object.
+state_json() {
+    if [[ -f "${STATE_FILE}" ]] && jq -e 'type == "object"' "${STATE_FILE}" >/dev/null 2>&1; then
+        jq -c '.' "${STATE_FILE}"
+        return 0
+    fi
+    local relay="" switched=""
+    if [[ -f "${STATE_FILE}" ]]; then
+        relay=$(sed -n 's/^relay=//p' "${STATE_FILE}" | head -n1)
+        switched=$(sed -n 's/^switched_at=//p' "${STATE_FILE}" | head -n1)
+    fi
+    [[ "${switched}" =~ ^[0-9]+$ ]] || switched=0
+    jq -nc --arg relay "${relay}" --argjson t "${switched}" '{relay: $relay, switched_at: $t}'
+}
+
+state_save() {
+    local json="$1"
+    printf '%s\n' "${json}" >"${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "${STATE_FILE}"
+}
+
 # Current relay hostname from mullvad status --json.
 # Hostname lives under .details.location.hostname (verified on this box).
 current_relay() {
@@ -121,46 +142,52 @@ switch_to() {
     fi
     restore_tailscale_rules
     # Record state.
-    printf 'relay=%s\nswitched_at=%s\n' "${target}" "$(date +%s)" >"${STATE_FILE}"
+    local cur
+    cur=$(state_json)
+    cur=$(printf '%s\n' "${cur}" | jq -c --arg relay "${target}" --argjson t "$(date +%s)" '.relay = $relay | .switched_at = $t')
+    state_save "${cur}"
     log "connected to ${target}; tailscale rules restored"
     return 0
 }
 
 # Mark a relay as temporarily bad so we don't immediately retry it.
 mark_bad() {
-    local host="$1"
-    local now
+    local host="$1" now cur
     now=$(date +%s)
-    local existing
-    existing=$(jq -r --arg h "${host}" '.bad // {} | .[$h] // 0' "${STATE_FILE}" 2>/dev/null || echo 0)
-    jq --arg h "${host}" --argjson t "${now}" '.bad //= {} | .bad[$h] = $t' "${STATE_FILE}" >"${STATE_FILE}.tmp" 2>/dev/null \
-        && mv "${STATE_FILE}.tmp" "${STATE_FILE}" || true
+    cur=$(state_json)
+    cur=$(printf '%s\n' "${cur}" | jq -c --arg h "${host}" --argjson t "${now}" '.bad //= {} | .bad[$h] = $t')
+    state_save "${cur}"
     log "marked ${host} as bad (cooldown ${BAD_RELAY_COOLDOWN}s)"
 }
 
 # Is a relay inside its bad-relay cooldown?
 is_bad() {
-    local host="$1"
-    local now bad_until
+    local host="$1" now bad_until
     now=$(date +%s)
-    bad_until=$(jq -r --arg h "${host}" '(.bad // {})[$h] // 0' "${STATE_FILE}" 2>/dev/null || echo 0)
+    bad_until=$(state_json | jq -r --arg h "${host}" '(.bad // {})[$h] // 0')
+    [[ "${bad_until}" =~ ^[0-9]+$ ]] || bad_until=0
     [[ ${now} -lt $((bad_until + BAD_RELAY_COOLDOWN)) ]]
 }
 
 clear_bad() {
-    jq 'del(.bad)' "${STATE_FILE}" >"${STATE_FILE}.tmp" 2>/dev/null && mv "${STATE_FILE}.tmp" "${STATE_FILE}" || true
+    local cur
+    cur=$(state_json | jq -c 'del(.bad)')
+    state_save "${cur}"
 }
 
 # Primary relay cooldown (switch-back timer).
 primary_cooldown_active() {
     local now switched_at
     now=$(date +%s)
-    switched_at=$(jq -r '.switched_at // 0' "${STATE_FILE}" 2>/dev/null || echo 0)
+    switched_at=$(state_json | jq -r '.switched_at // 0')
+    [[ "${switched_at}" =~ ^[0-9]+$ ]] || switched_at=0
     [[ ${now} -lt $((switched_at + PRIMARY_SWITCHBACK_COOLDOWN)) ]]
 }
 
 clear_switchback() {
-    jq 'del(.switched_at)' "${STATE_FILE}" >"${STATE_FILE}.tmp" 2>/dev/null && mv "${STATE_FILE}.tmp" "${STATE_FILE}" || true
+    local cur
+    cur=$(state_json | jq -c 'del(.switched_at)')
+    state_save "${cur}"
 }
 
 # Pick the best available relay: primary if cooldown expired, else first
@@ -277,8 +304,8 @@ cmd_status() {
     echo "daita:       $(daita_on && echo on || echo off)"
     echo "primary:     ${PRIMARY_RELAY}"
     if [[ -f "${STATE_FILE}" ]]; then
-        echo "bad relays:  $(jq -r '(.bad // {} | keys | join(", ")) // "none"' "${STATE_FILE}")"
-        echo "switched at: $(jq -r '.switched_at // "never"' "${STATE_FILE}")"
+        echo "bad relays:  $(state_json | jq -r '(.bad // {} | keys | join(", ")) // "none"')"
+        echo "switched at: $(state_json | jq -r '.switched_at // "never"')"
     fi
     echo "tunnel ok:   $(tunnel_ok && echo yes || echo no)"
 }
